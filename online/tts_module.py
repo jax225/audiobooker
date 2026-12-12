@@ -11,8 +11,8 @@ from bs4 import BeautifulSoup, Comment
 
 
 # ---------- Config ----------
-MAX_RETRIES = 3                  # внешние циклы на батч
-MAX_ATTEMPTS_PER_PARAGRAPH = 3   # попытки на один абзац
+MAX_RETRIES = 10                  # внешние циклы на батч
+MAX_ATTEMPTS_PER_PARAGRAPH = 10   # попытки на один абзац
 BASE_TIMEOUT = 30                # базовая пауза, сек
 
 BATCH_SIZE = 10                  # абзацев в батче
