@@ -12,10 +12,8 @@ from bs4 import BeautifulSoup, Comment
 
 # ---------- Config ----------
 MAX_RETRIES = 10                  # внешние циклы на батч
-MAX_ATTEMPTS_PER_PARAGRAPH = 10   # попытки на один абзац
-BASE_TIMEOUT = 30                # базовая пауза, сек
+BASE_TIMEOUT = 30                 # базовая пауза, сек
 
-BATCH_SIZE = 10                  # абзацев в батче
 TMP_PAD = 5                      # 00001
 MERGED_PAD = 4                   # 0001
 
@@ -50,9 +48,9 @@ def extract_paragraphs(html_content):
 
 # ---------- Batching ----------
 
-def _build_batches(paragraphs):
+def _build_batches(paragraphs, batch_size):
     """
-    Группирует абзацы в батчи по BATCH_SIZE, не пересекая границы глав.
+    Группирует абзацы в батчи по batch_size, не пересекая границы глав.
     Возвращает список:
       {'batch_num', 'chapter', 'is_first_of_chapter', 'paragraphs': [...]}
     где paragraph = {'para_num', 'chapter', 'is_first_of_chapter', 'text'}
@@ -92,7 +90,7 @@ def _build_batches(paragraphs):
             'text': p['text'],
         })
 
-        if len(current_batch) >= BATCH_SIZE:
+        if len(current_batch) >= batch_size:
             flush()
 
     flush()
@@ -123,8 +121,8 @@ def _merged_name(batch):
 
 # ---------- Generation ----------
 
-async def generate_with_retry(text, voice, speed, log_callback=None):
-    for attempt in range(1, MAX_ATTEMPTS_PER_PARAGRAPH + 1):
+async def generate_with_retry(text, voice, speed, max_attempts, log_callback=None):
+    for attempt in range(1, max_attempts + 1):
         try:
             communicate = edge_tts.Communicate(text, voice, rate=speed)
             audio = b''
@@ -136,9 +134,9 @@ async def generate_with_retry(text, voice, speed, log_callback=None):
             return True, audio
         except (aiohttp.ClientError, asyncio.TimeoutError,
                 ConnectionError, NetworkError) as e:
-            if attempt < MAX_ATTEMPTS_PER_PARAGRAPH:
+            if attempt < max_attempts:
                 if log_callback:
-                    log_callback(f"   ⚠️ попытка {attempt} не удалась: {e}")
+                    log_callback(f"   ⚠️ попытка {attempt}/{max_attempts} не удалась: {e}")
                 await asyncio.sleep(BASE_TIMEOUT * attempt)
             else:
                 if log_callback:
@@ -151,7 +149,7 @@ async def generate_with_retry(text, voice, speed, log_callback=None):
     return False, None
 
 
-async def _gen_one(text, voice, speed, out_dir, filename, log_callback=None):
+async def _gen_one(text, voice, speed, out_dir, filename, max_attempts, log_callback=None):
     path = out_dir / filename
     if path.exists() and path.stat().st_size > 0:
         if log_callback:
@@ -161,7 +159,7 @@ async def _gen_one(text, voice, speed, out_dir, filename, log_callback=None):
     if log_callback:
         log_callback(f"🎤 {filename}")
 
-    ok, audio = await generate_with_retry(text, voice, speed, log_callback)
+    ok, audio = await generate_with_retry(text, voice, speed, max_attempts, log_callback)
     if ok and audio:
         path.write_bytes(audio)
         size = path.stat().st_size
@@ -178,8 +176,7 @@ async def _gen_one(text, voice, speed, out_dir, filename, log_callback=None):
 
 def _merge_mp3(input_paths, output_path, log_callback=None):
     """
-    Байтовая склейка MP3 (edge-tts выдаёт однородный поток 24 kHz / 48 kbps / mono).
-    Пишем во временный .merging и атомарно переименовываем.
+    Байтовая склейка MP3.
     """
     temp_path = output_path.with_name(output_path.name + ".merging")
     try:
@@ -205,7 +202,7 @@ def _merge_mp3(input_paths, output_path, log_callback=None):
 
 # ---------- Batch pipeline ----------
 
-async def _process_batch(batch, out_dir, voice, speed, log_callback, stop_event):
+async def _process_batch(batch, out_dir, voice, speed, max_attempts, log_callback, stop_event):
     merged_name = _merged_name(batch)
     merged_path = out_dir / merged_name
 
@@ -240,7 +237,7 @@ async def _process_batch(batch, out_dir, voice, speed, log_callback, stop_event)
         for para, name in missing:
             if stop_event.is_set():
                 return False
-            await _gen_one(para['text'], voice, speed, out_dir, name, log_callback)
+            await _gen_one(para['text'], voice, speed, out_dir, name, max_attempts, log_callback)
 
         if cycle < MAX_RETRIES:
             # пауза между циклами, но реагируем на стоп
@@ -281,7 +278,7 @@ async def _process_batch(batch, out_dir, voice, speed, log_callback, stop_event)
 
 # ---------- Entry point ----------
 
-async def _async_generate(html_path, output_dir, voice, speed, start_from,
+async def _async_generate(html_path, output_dir, voice, speed, start_from, batch_size, max_attempts,
                           log_callback, progress_callback, stop_event):
     try:
         with open(html_path, 'r', encoding='utf-8') as f:
@@ -297,7 +294,7 @@ async def _async_generate(html_path, output_dir, voice, speed, start_from,
             log_callback("❌ Не найдено ни одного абзаца <p>")
         return False
 
-    all_batches = _build_batches(paragraphs)
+    all_batches = _build_batches(paragraphs, batch_size)
     total_batches = len(all_batches)
     total_paras = sum(len(b['paragraphs']) for b in all_batches)
 
@@ -327,7 +324,7 @@ async def _async_generate(html_path, output_dir, voice, speed, start_from,
                 log_callback("⏹ Остановлено пользователем")
             return False
 
-        ok = await _process_batch(batch, out_dir, voice, speed, log_callback, stop_event)
+        ok = await _process_batch(batch, out_dir, voice, speed, max_attempts, log_callback, stop_event)
         if ok:
             processed += 1
         else:
@@ -346,14 +343,14 @@ async def _async_generate(html_path, output_dir, voice, speed, start_from,
     return True
 
 
-def run_generation(html_path, output_dir, voice, speed, start_from,
+def run_generation(html_path, output_dir, voice, speed, start_from, batch_size=10, max_attempts=10,
                    log_callback=None, progress_callback=None, stop_event=None):
-    """Синхронная обёртка для GUI. Сигнатура совместима с main_gui.py."""
+    """Синхронная обёртка для GUI."""
     if stop_event is None:
         stop_event = threading.Event()
 
     async def _run():
-        return await _async_generate(html_path, output_dir, voice, speed, start_from,
+        return await _async_generate(html_path, output_dir, voice, speed, start_from, batch_size, max_attempts,
                                      log_callback, progress_callback, stop_event)
 
     loop = asyncio.new_event_loop()

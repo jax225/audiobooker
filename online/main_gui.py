@@ -7,11 +7,12 @@ import os
 from txt2html_module import create_html_from_txt
 from tts_module import run_generation
 
+
 class AudioBookApp:
     def __init__(self, root):
         self.root = root
         self.root.title("AudioBook Maker")
-        self.root.geometry("700x550")
+        self.root.geometry("700x600")  # Немного увеличили высоту из-за новых полей
         self.root.resizable(True, True)
 
         # Переменные
@@ -21,6 +22,8 @@ class AudioBookApp:
         self.voice = tk.StringVar(value="ru-RU-SvetlanaNeural")
         self.speed = tk.StringVar(value="+0%")
         self.start_num = tk.IntVar(value=1)
+        self.batch_size = tk.IntVar(value=10)  # <--- Новая переменная
+        self.max_attempts = tk.IntVar(value=10)  # <--- Новая переменная
 
         self.generation_thread = None
         self.stop_event = threading.Event()
@@ -32,7 +35,6 @@ class AudioBookApp:
         title = tk.Label(self.root, text="AudioBook Maker", font=("Arial", 16, "bold"))
         title.pack(pady=10)
 
-        # Notebook (вкладки) или просто фреймы — сделаем два больших фрейма
         main_frame = ttk.Frame(self.root, padding="10")
         main_frame.pack(fill=tk.BOTH, expand=True)
 
@@ -70,19 +72,39 @@ class AudioBookApp:
         settings_frame = ttk.Frame(step2_frame)
         settings_frame.grid(row=2, column=0, columnspan=3, pady=10, sticky=tk.W)
 
-        ttk.Label(settings_frame, text="Голос:").grid(row=0, column=0, padx=5)
+        # --- Первая строка настроек ---
+        ttk.Label(settings_frame, text="Голос:").grid(row=0, column=0, padx=5, pady=2)
         voice_combo = ttk.Combobox(settings_frame, textvariable=self.voice, width=20,
                                    values=["ru-RU-SvetlanaNeural", "ru-RU-DariyaNeural",
                                            "ru-RU-DmitryNeural", "ru-RU-MikhailNeural"])
-        voice_combo.grid(row=0, column=1, padx=5)
+        voice_combo.grid(row=0, column=1, padx=5, pady=2)
 
-        ttk.Label(settings_frame, text="Скорость:").grid(row=0, column=2, padx=5)
+        ttk.Label(settings_frame, text="Скорость:").grid(row=0, column=2, padx=5, pady=2)
         speed_combo = ttk.Combobox(settings_frame, textvariable=self.speed, width=10,
                                    values=["-20%", "-10%", "+0%", "+10%", "+20%", "+30%", "+50%"])
-        speed_combo.grid(row=0, column=3, padx=5)
+        speed_combo.grid(row=0, column=3, padx=5, pady=2)
 
-        ttk.Label(settings_frame, text="Начать с номера:").grid(row=0, column=4, padx=5)
-        ttk.Entry(settings_frame, textvariable=self.start_num, width=8).grid(row=0, column=5, padx=5)
+        ttk.Label(settings_frame, text="Начать с номера:").grid(row=0, column=4, padx=5, pady=2)
+        ttk.Entry(settings_frame, textvariable=self.start_num, width=8).grid(row=0, column=5, padx=5, pady=2)
+
+        # --- Вторая строка настроек (под голосом) ---
+        ttk.Label(settings_frame, text="Попыток на абзац:").grid(row=1, column=0, padx=5, pady=5, sticky=tk.E)
+        ttk.Entry(settings_frame, textvariable=self.max_attempts, width=5).grid(row=1, column=1, padx=5, pady=5,
+                                                                                sticky=tk.W)
+
+        # Кнопка инфо для Попыток
+        btn_info_att = tk.Button(settings_frame, text="i", font=("Arial", 8, "bold"), width=2,
+                                 bg="#e0e0e0", command=self.show_info_attempts)
+        btn_info_att.grid(row=1, column=1, padx=(50, 0), pady=5, sticky=tk.W)
+
+        ttk.Label(settings_frame, text="Абзацев в MP3:").grid(row=1, column=2, padx=5, pady=5, sticky=tk.E)
+        ttk.Entry(settings_frame, textvariable=self.batch_size, width=5).grid(row=1, column=3, padx=5, pady=5,
+                                                                              sticky=tk.W)
+
+        # Кнопка инфо для Батча
+        btn_info_batch = tk.Button(settings_frame, text="i", font=("Arial", 8, "bold"), width=2,
+                                   bg="#e0e0e0", command=self.show_info_batch)
+        btn_info_batch.grid(row=1, column=3, padx=(50, 0), pady=5, sticky=tk.W)
 
         # Кнопки запуска и остановки
         btn_frame = ttk.Frame(step2_frame)
@@ -107,12 +129,33 @@ class AudioBookApp:
         step2_frame.rowconfigure(6, weight=1)
         step2_frame.columnconfigure(0, weight=1)
 
-        self.log_text = tk.Text(log_frame, height=12, wrap=tk.WORD)
+        self.log_text = tk.Text(log_frame, height=10, wrap=tk.WORD)
         scrollbar = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scrollbar.set)
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
+    # --- Всплывающие подсказки ---
+    def show_info_attempts(self):
+        messagebox.showinfo(
+            "Попыток на абзац",
+            "Сколько раз программа попытается скачать один и тот же абзац, если сеть отвалится.\n\n"
+            "Если вечером много ошибок (close code 1006), поставьте 15-20. "
+            "Пауза между попытками увеличивается автоматически (30 сек, 60 сек и т.д.)."
+        )
+
+    def show_info_batch(self):
+        messagebox.showinfo(
+            "Абзацев в одном MP3",
+            "Сколько кусочков текста (по ~1 мин) программа склеит в один файл.\n\n"
+            "Например:\n"
+            "1 — файлы по 1 минуте (как в первой версии)\n"
+            "10 — файлы по ~10 минут (рекомендуется)\n"
+            "30 — файлы по ~30 минут (для дальнобойщиков)\n\n"
+            "Примечание: программа никогда не склеивает абзацы из разных глав."
+        )
+
+    # --- Логика файлов ---
     def browse_txt(self):
         filename = filedialog.askopenfilename(title="Выберите TXT файл",
                                               filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
@@ -131,7 +174,6 @@ class AudioBookApp:
             self.output_dir.set(dirname)
 
     def log(self, message):
-        """Добавляет сообщение в лог и прокручивает вниз"""
         self.log_text.insert(tk.END, message + "\n")
         self.log_text.see(tk.END)
         self.root.update_idletasks()
@@ -155,7 +197,7 @@ class AudioBookApp:
         self.btn_create_html.config(state=tk.NORMAL, text="Создать HTML")
         if success:
             self.lbl_html_result.config(text=f"✅ {msg} ({count} абзацев)", foreground="green")
-            self.html_path.set(html_path)  # автоматически подставляем путь в Шаг 2
+            self.html_path.set(html_path)
             self.log(f"HTML создан: {html_path}")
         else:
             self.lbl_html_result.config(text=f"❌ {msg}", foreground="red")
@@ -171,7 +213,23 @@ class AudioBookApp:
             messagebox.showerror("Ошибка", "Выберите папку для сохранения MP3")
             return
 
-        # Проверяем, существует ли папка, если нет - создаём
+        # Проверка настроек
+        try:
+            b_size = int(self.batch_size.get())
+            if b_size < 1:
+                raise ValueError
+        except (ValueError, tk.TclError):
+            messagebox.showerror("Ошибка", "«Абзацев в MP3» должно быть целым числом больше 0")
+            return
+
+        try:
+            m_attempts = int(self.max_attempts.get())
+            if m_attempts < 1:
+                raise ValueError
+        except (ValueError, tk.TclError):
+            messagebox.showerror("Ошибка", "«Попыток на абзац» должно быть целым числом больше 0")
+            return
+
         if not os.path.exists(out_dir):
             try:
                 os.makedirs(out_dir)
@@ -180,7 +238,6 @@ class AudioBookApp:
                 messagebox.showerror("Ошибка", f"Не удалось создать папку:\n{e}")
                 return
 
-        # Блокируем кнопки
         self.btn_start.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.NORMAL)
         self.progress['value'] = 0
@@ -189,15 +246,14 @@ class AudioBookApp:
 
         self.stop_event.clear()
 
-        # Запускаем генерацию в отдельном потоке
         self.generation_thread = threading.Thread(
             target=self._generation_worker,
-            args=(html, out_dir, self.voice.get(), self.speed.get(), self.start_num.get()),
+            args=(html, out_dir, self.voice.get(), self.speed.get(), self.start_num.get(), b_size, m_attempts),
             daemon=True
         )
         self.generation_thread.start()
 
-    def _generation_worker(self, html, out_dir, voice, speed, start_num):
+    def _generation_worker(self, html, out_dir, voice, speed, start_num, batch_size, max_attempts):
         def log_callback(msg):
             self.root.after(0, self.log, msg)
 
@@ -211,6 +267,8 @@ class AudioBookApp:
                 voice=voice,
                 speed=speed,
                 start_from=start_num,
+                batch_size=batch_size,
+                max_attempts=max_attempts,
                 log_callback=log_callback,
                 progress_callback=progress_callback,
                 stop_event=self.stop_event
@@ -241,6 +299,7 @@ class AudioBookApp:
         self.stop_event.set()
         self.btn_stop.config(state=tk.DISABLED)
         self.log("⏹ Отправлен сигнал остановки...")
+
 
 if __name__ == "__main__":
     root = tk.Tk()
