@@ -3,19 +3,20 @@ import asyncio
 import os
 import shutil
 import threading
+import json
+import re
 from pathlib import Path
 
 import aiohttp
 import edge_tts
 from bs4 import BeautifulSoup, Comment
 
-
 # ---------- Config ----------
-MAX_RETRIES = 10                  # внешние циклы на батч
-BASE_TIMEOUT = 30                 # базовая пауза, сек
+MAX_RETRIES = 10  # внешние циклы на батч
+BASE_TIMEOUT = 30  # базовая пауза, сек
 
-TMP_PAD = 5                      # 00001
-MERGED_PAD = 4                   # 0001
+TMP_PAD = 5  # 00001
+MERGED_PAD = 4  # 0001
 
 
 class NetworkError(Exception):
@@ -27,7 +28,6 @@ class NetworkError(Exception):
 def extract_paragraphs(html_content):
     """
     Возвращает [{'text', 'len', 'chapter'}, ...].
-    Имя главы берётся из маркеров <!-- CHAPTER_START: ... --> / <!-- CHAPTER_END: ... -->.
     """
     soup = BeautifulSoup(html_content, 'html.parser')
     result = []
@@ -48,16 +48,14 @@ def extract_paragraphs(html_content):
 
 # ---------- Batching ----------
 
-def _build_batches(paragraphs, batch_size):
+def _build_batches(paragraphs, batch_size, start_num=1, start_batch_num=1):
     """
     Группирует абзацы в батчи по batch_size, не пересекая границы глав.
-    Возвращает список:
-      {'batch_num', 'chapter', 'is_first_of_chapter', 'paragraphs': [...]}
-    где paragraph = {'para_num', 'chapter', 'is_first_of_chapter', 'text'}
+    start_batch_num - с какого номера начинать нумерацию батчей (чтобы не перезаписать старые файлы).
     """
     batches = []
-    batch_num = 0
-    para_num = 0
+    batch_num = start_batch_num - 1  # <--- ИСПРАВЛЕНИЕ: начинаем с нужного номера
+    para_num = start_num - 1
     current_batch = []
     prev_chapter = object()
 
@@ -78,7 +76,6 @@ def _build_batches(paragraphs, batch_size):
         is_first = (chapter != prev_chapter)
         prev_chapter = chapter
 
-        # смена главы → закрываем предыдущий батч
         if is_first and current_batch:
             flush()
 
@@ -100,7 +97,6 @@ def _build_batches(paragraphs, batch_size):
 # ---------- Filenames ----------
 
 def _tmp_name(para, batch_num):
-    """00001_Глава_1_….mp3.tmp1 | 00002.mp3.tmp1"""
     num = str(para['para_num']).zfill(TMP_PAD)
     if para['is_first_of_chapter'] and para['chapter']:
         base = f"{num}_{para['chapter']}"
@@ -110,13 +106,50 @@ def _tmp_name(para, batch_num):
 
 
 def _merged_name(batch):
-    """0001_Глава_1_….mp3 | 0002.mp3"""
     num = str(batch['batch_num']).zfill(MERGED_PAD)
     if batch['is_first_of_chapter'] and batch['chapter']:
         base = f"{num}_{batch['chapter']}"
     else:
         base = num
     return f"{base}.mp3"
+
+
+# ---------- State & Helpers ----------
+
+def _get_state_path(out_dir):
+    return out_dir / "audiobook_state.json"
+
+
+def _load_state(out_dir):
+    path = _get_state_path(out_dir)
+    if path.exists():
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"next_para": 1}
+
+
+def _save_state(out_dir, state):
+    path = _get_state_path(out_dir)
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(state, f, ensure_ascii=False, indent=4)
+    except Exception as e:
+        print(f"Не удалось сохранить состояние: {e}")
+
+
+def _get_max_batch_num(out_dir):
+    """Ищет максимальный номер уже существующего MP3 файла (например, из 0002.mp3 вернет 2)."""
+    max_num = 0
+    for f in out_dir.glob("*.mp3"):
+        m = re.match(r'^(\d{4})', f.name)
+        if m:
+            num = int(m.group(1))
+            if num > max_num:
+                max_num = num
+    return max_num
 
 
 # ---------- Generation ----------
@@ -175,9 +208,6 @@ async def _gen_one(text, voice, speed, out_dir, filename, max_attempts, log_call
 # ---------- Merging ----------
 
 def _merge_mp3(input_paths, output_path, log_callback=None):
-    """
-    Байтовая склейка MP3.
-    """
     temp_path = output_path.with_name(output_path.name + ".merging")
     try:
         with open(temp_path, 'wb') as out:
@@ -206,7 +236,6 @@ async def _process_batch(batch, out_dir, voice, speed, max_attempts, log_callbac
     merged_name = _merged_name(batch)
     merged_path = out_dir / merged_name
 
-    # уже готов — пропускаем целиком
     if merged_path.exists() and merged_path.stat().st_size > 0:
         if log_callback:
             log_callback(f"⏩ Батч {batch['batch_num']} уже готов: {merged_name}")
@@ -219,7 +248,6 @@ async def _process_batch(batch, out_dir, voice, speed, max_attempts, log_callbac
         log_callback(f"🔄 Батч {batch['batch_num']}: {total} абзацев, "
                      f"глава: {batch['chapter'] or '—'}")
 
-    # 1) генерируем недостающие tmp (с внешними циклами на батч)
     for cycle in range(1, MAX_RETRIES + 1):
         if stop_event.is_set():
             return False
@@ -240,13 +268,11 @@ async def _process_batch(batch, out_dir, voice, speed, max_attempts, log_callbac
             await _gen_one(para['text'], voice, speed, out_dir, name, max_attempts, log_callback)
 
         if cycle < MAX_RETRIES:
-            # пауза между циклами, но реагируем на стоп
             for _ in range(BASE_TIMEOUT):
                 if stop_event.is_set():
                     return False
                 await asyncio.sleep(1)
 
-    # 2) жёсткая проверка ПЕРЕД склейкой
     missing_final = [
         n for n in tmp_names
         if not (out_dir / n).exists() or (out_dir / n).stat().st_size == 0
@@ -255,18 +281,14 @@ async def _process_batch(batch, out_dir, voice, speed, max_attempts, log_callbac
         if log_callback:
             log_callback(f"❌ Батч {batch['batch_num']}: "
                          f"{len(missing_final)} tmp отсутствуют после {MAX_RETRIES} циклов")
-            for n in missing_final:
-                log_callback(f"   • {n}")
         return False
 
-    # 3) склейка
     tmp_paths = [out_dir / n for n in tmp_names]
     if log_callback:
         log_callback(f"🔗 Склейка {len(tmp_paths)} → {merged_name}")
     if not _merge_mp3(tmp_paths, merged_path, log_callback):
         return False
 
-    # 4) чистим tmp (освобождаем ~10 МБ на батч)
     for p in tmp_paths:
         try:
             p.unlink()
@@ -294,41 +316,66 @@ async def _async_generate(html_path, output_dir, voice, speed, start_from, batch
             log_callback("❌ Не найдено ни одного абзаца <p>")
         return False
 
-    all_batches = _build_batches(paragraphs, batch_size)
-    total_batches = len(all_batches)
-    total_paras = sum(len(b['paragraphs']) for b in all_batches)
-
-    # start_from: «пропустить батчи, целиком лежащие до абзаца N»
-    batches = [b for b in all_batches if b['paragraphs'][-1]['para_num'] >= start_from]
-    total_to_run = len(batches)
-
-    if total_to_run == 0:
-        if log_callback:
-            log_callback(f"❌ start_from={start_from} больше общего числа абзацев ({total_paras})")
-        return False
-
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # --- ЧИТАЕМ СОСТОЯНИЕ ---
+    state = _load_state(out_dir)
+    state_next_para = state.get('next_para', 1)
+
+    # Определяем, с какого абзаца реально начинать
+    actual_start = max(start_from, state_next_para)
+
     if log_callback:
-        log_callback(f"📖 Абзацев: {total_paras}, батчей: {total_batches}, "
-                     f"к обработке: {total_to_run} (с абзаца {start_from})")
+        if actual_start > 1:
+            log_callback(f"🔍 Найдено состояние: продолжаем с абзаца {actual_start} (пропускаем готовое)")
+
+    total_paras = len(paragraphs)
+    if actual_start > total_paras:
+        if log_callback:
+            log_callback(f"❌ Начать с {actual_start} невозможно, всего абзацев: {total_paras}")
+        return False
+
+    # Отрезаем уже обработанные абзацы
+    remaining_paragraphs = paragraphs[actual_start - 1:]
+
+    # --- ИСПРАВЛЕНИЕ: ищем максимальный номер уже существующего файла ---
+    max_existing_batch = _get_max_batch_num(out_dir)
+    next_batch_num = max_existing_batch + 1
+
+    # Собираем батчи начиная с нужного индекса и с правильного номера файла
+    all_batches = _build_batches(
+        remaining_paragraphs,
+        batch_size,
+        start_num=actual_start,
+        start_batch_num=next_batch_num
+    )
+    total_to_run = len(all_batches)
+
+    if log_callback:
+        log_callback(f"📖 Всего абзацев: {total_paras}, осталось обработать: {len(remaining_paragraphs)}")
         log_callback(f"📁 Папка: {out_dir.absolute()}")
 
     processed = 0
     failed = []
 
-    for batch in batches:
+    for batch in all_batches:
         if stop_event.is_set():
             if log_callback:
                 log_callback("⏹ Остановлено пользователем")
             return False
 
         ok = await _process_batch(batch, out_dir, voice, speed, max_attempts, log_callback, stop_event)
+
         if ok:
             processed += 1
+            # --- ОБНОВЛЯЕМ СОСТОЯНИЕ ---
+            state['next_para'] = batch['paragraphs'][-1]['para_num'] + 1
+            _save_state(out_dir, state)
         else:
             failed.append(batch['batch_num'])
+            # Если батч не удался, прерываем цикл, чтобы состояние не перескочило
+            break
 
         if progress_callback:
             progress_callback(processed, total_to_run)
@@ -345,7 +392,6 @@ async def _async_generate(html_path, output_dir, voice, speed, start_from, batch
 
 def run_generation(html_path, output_dir, voice, speed, start_from, batch_size=10, max_attempts=10,
                    log_callback=None, progress_callback=None, stop_event=None):
-    """Синхронная обёртка для GUI."""
     if stop_event is None:
         stop_event = threading.Event()
 
